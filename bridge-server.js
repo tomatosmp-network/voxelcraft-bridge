@@ -18,7 +18,7 @@ const { Vec3 } = require('vec3');
 const PORT = Number(process.env.PORT || 8081);
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 20);
 const DEFAULT_MC_VERSION = process.env.MC_VERSION || '1.21.4';
-const CHUNK_RADIUS = 6; // 13x13 chunks = 208x208 blocks around player (full horizon!)
+const CHUNK_RADIUS = 5; // 11x11 chunks = 176x176 blocks (smooth 60 FPS + full horizon)
 const TARGET_VC_SPAWN_Y = 10;
 const sessions = new Set();
 
@@ -386,6 +386,15 @@ wss.on('connection', (ws) => {
     red: 'c', light_purple: 'd', yellow: 'e', white: 'f'
   };
 
+  function normalizeLegacyHex(str) {
+    if (!str) return '';
+    // Convert Spigot §x§R§R§G§G§B§B -> &#RRGGBB so client renders true 24-bit RGB gradients!
+    return String(str).replace(/[§&]x([§&][0-9a-f]){6}/gi, (m) => {
+      const hex = m.replace(/[§&]x/i, '').replace(/[§&]/g, '');
+      return '&#' + hex;
+    });
+  }
+
   function componentToLegacy(comp) {
     if (comp === null || comp === undefined) return '';
     if (typeof comp === 'string') {
@@ -393,20 +402,25 @@ wss.on('connection', (ws) => {
       if (s.startsWith('{') || s.startsWith('[')) {
         try { return componentToLegacy(JSON.parse(s)); } catch (_) {}
       }
-      return comp;
+      return normalizeLegacyHex(comp);
     }
     if (typeof comp === 'number' || typeof comp === 'boolean') return String(comp);
     if (Array.isArray(comp)) return comp.map(componentToLegacy).join('');
     if (typeof comp === 'object') {
       if (comp.value !== undefined && comp.type !== undefined) return componentToLegacy(comp.value);
       let prefix = '';
-      const col = comp.color && (typeof comp.color === 'string' ? comp.color : comp.color.value);
-      if (col && COLOR_TO_CODE[col]) prefix += '§' + COLOR_TO_CODE[col];
+      const rawCol = comp.color && (typeof comp.color === 'string' ? comp.color : comp.color.value);
+      if (rawCol) {
+        const cStr = String(rawCol).trim();
+        if (/^#[0-9a-f]{6}$/i.test(cStr)) prefix += '&' + cStr;
+        else if (COLOR_TO_CODE[cStr.toLowerCase()]) prefix += '§' + COLOR_TO_CODE[cStr.toLowerCase()];
+      }
       if (comp.bold === true || (comp.bold && comp.bold.value === 1)) prefix += '§l';
       if (comp.italic === true || (comp.italic && comp.italic.value === 1)) prefix += '§o';
       if (comp.underlined === true || (comp.underlined && comp.underlined.value === 1)) prefix += '§n';
-      let out = prefix + (typeof comp.text === 'string' ? comp.text : (comp.text && typeof comp.text.value === 'string' ? comp.text.value : ''));
-      if (typeof comp.translate === 'string' && !out) out = prefix + comp.translate;
+      const rawText = typeof comp.text === 'string' ? comp.text : (comp.text && typeof comp.text.value === 'string' ? comp.text.value : '');
+      let out = prefix + normalizeLegacyHex(rawText);
+      if (typeof comp.translate === 'string' && !rawText) out = prefix + comp.translate;
       const extras = comp.extra && (Array.isArray(comp.extra) ? comp.extra : (comp.extra.value && Array.isArray(comp.extra.value.value) ? comp.extra.value.value : null));
       if (Array.isArray(extras)) out += extras.map(componentToLegacy).join('');
       return out;
@@ -437,33 +451,48 @@ wss.on('connection', (ws) => {
     return '';
   }
 
+  const lastHologramById = new Map();
+
   function sendHologramsSnapshot() {
     if (!bot || !bot.entity || !bot.entities) return;
     const px = bot.entity.position.x, pz = bot.entity.position.z;
-    const items = [];
+    const seenIds = new Set();
+    const updated = [];
     for (const ent of Object.values(bot.entities)) {
       if (!ent || !ent.position || ent.id === bot.entity.id) continue;
       const dx = ent.position.x - px, dz = ent.position.z - pz;
-      if (dx * dx + dz * dz > 96 * 96) continue;
+      if (dx * dx + dz * dz > 84 * 84) continue;
       const n = String(ent.name || '').toLowerCase();
       if (n === 'text_display' || n === 'armor_stand' || n === 'area_effect_cloud' || ent.metadata?.[2]) {
         const txt = extractEntityHologramText(ent);
-        if (txt && txt.replace(/§[0-9a-fk-or]/gi, '').trim().length > 0) {
+        const plain = txt.replace(/&#[0-9a-f]{6}/gi, '').replace(/[§&][0-9a-fk-or]/gi, '').trim();
+        if (plain.length > 0) {
           const yAdj = n === 'armor_stand' ? 2.05 : (n === 'text_display' ? 0.15 : 1.1);
-          items.push({
+          const item = {
             id: ent.id,
             x: Number(ent.position.x.toFixed(2)),
             y: Number((ent.position.y - yOffset + yAdj).toFixed(2)),
             z: Number(ent.position.z.toFixed(2)),
-            text: txt.slice(0, 260)
-          });
+            text: txt.slice(0, 320)
+          };
+          seenIds.add(ent.id);
+          const sig = `${item.x}|${item.y}|${item.z}|${item.text}`;
+          if (lastHologramById.get(ent.id) !== sig) {
+            lastHologramById.set(ent.id, sig);
+            updated.push(item);
+          }
         }
       }
     }
-    const sig = JSON.stringify(items);
-    if (sig !== lastHologramSig) {
-      lastHologramSig = sig;
-      safeSend(ws, { type: 'holograms', items });
+    const removed = [];
+    for (const oldId of Array.from(lastHologramById.keys())) {
+      if (!seenIds.has(oldId)) {
+        lastHologramById.delete(oldId);
+        removed.push(oldId);
+      }
+    }
+    if (updated.length > 0 || removed.length > 0) {
+      safeSend(ws, { type: 'holograms_delta', updated, removed });
     }
   }
 
@@ -542,8 +571,8 @@ wss.on('connection', (ws) => {
       if (!probe) return false;
     }
 
-    const minY = Math.max(-64, Math.floor(centerY) - 48);
-    const maxY = Math.min(319, Math.floor(centerY) + 64);
+    const minY = Math.max(-64, Math.floor(centerY) - 36);
+    const maxY = Math.min(319, Math.floor(centerY) + 48);
     const batch = [];
     const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
 
@@ -572,7 +601,7 @@ wss.on('connection', (ws) => {
 
     if (batch.length > 0) {
       sentChunks.add(key);
-      const CHUNK_SEND = 1200;
+      const CHUNK_SEND = 1600;
       for (let i = 0; i < batch.length; i += CHUNK_SEND) {
         safeSend(ws, { type: 'blocks_batch', blocks: batch.slice(i, i + CHUNK_SEND) });
       }
@@ -581,8 +610,9 @@ wss.on('connection', (ws) => {
     return false;
   };
 
-  const streamNearbyChunks = (maxPerTick = 6) => {
+  const streamNearbyChunks = (maxPerTick = 2) => {
     if (!bot || !bot.entity) return;
+    if (ws.bufferedAmount && ws.bufferedAmount > 512 * 1024) return; // Prevent mobile lag flood!
     const pcx = Math.floor(bot.entity.position.x / 16);
     const pcz = Math.floor(bot.entity.position.z / 16);
     const py = bot.entity.position.y;
@@ -672,14 +702,26 @@ wss.on('connection', (ws) => {
             dimension: (bot.game && bot.game.dimension) || 'overworld'
           });
 
-          streamNearbyChunks(16);
+          streamNearbyChunks(4);
           if (chunkStreamTimer) clearInterval(chunkStreamTimer);
-          chunkStreamTimer = setInterval(() => streamNearbyChunks(6), 180);
+          chunkStreamTimer = setInterval(() => streamNearbyChunks(2), 120);
+          // Re-verify spawn 3x3 chunks after 1.6s so late-arriving Paper chunks NEVER leave a hole in the spawn floor!
+          setTimeout(() => {
+            if (!bot || !bot.entity || closed) return;
+            const pcx = Math.floor(bot.entity.position.x / 16);
+            const pcz = Math.floor(bot.entity.position.z / 16);
+            for (let dx = -1; dx <= 1; dx++) {
+              for (let dz = -1; dz <= 1; dz++) {
+                sentChunks.delete(`${pcx + dx},${pcz + dz}`);
+              }
+            }
+          }, 1600);
           if (hologramTimer) clearInterval(hologramTimer);
+          let sbTick = 0;
           hologramTimer = setInterval(() => {
             try { sendHologramsSnapshot(); } catch (_) {}
-            try { sendScoreboardSnapshot(); } catch (_) {}
-          }, 500);
+            if (++sbTick % 3 === 0) { try { sendScoreboardSnapshot(); } catch (_) {} }
+          }, 180);
           if (invSyncTimer) clearInterval(invSyncTimer);
           invSyncTimer = setInterval(() => {
             try { sendInventorySnapshot(); } catch (_) {}
