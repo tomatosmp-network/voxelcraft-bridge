@@ -496,21 +496,85 @@ wss.on('connection', (ws) => {
     }
   }
 
+  // === Raw MC 1.21.11 Scoreboard + Teams Tracker (TAB / FastBoard / Paper / Spigot) ===
+  const sbObjectives = new Map(); // name -> { title, scores: Map(entry -> { value, displayName, hideScore }) }
+  const sbTeams = new Map();      // teamName -> { prefix, suffix, players: Set }
+  const sbPlayerTeam = new Map(); // entryName -> teamName
+  let sbSidebarName = '';
+
+  function resolveTeamEntryText(entryName) {
+    const tName = sbPlayerTeam.get(entryName);
+    if (tName) {
+      const tm = sbTeams.get(tName);
+      if (tm) {
+        const pfx = tm.prefix || '';
+        const sfx = tm.suffix || '';
+        const combined = (pfx + entryName + sfx).trim();
+        if (combined) return combined;
+      }
+    }
+    // Also check Mineflayer bot.teamMap if available
+    if (bot && bot.teamMap && bot.teamMap[entryName]) {
+      const tm = bot.teamMap[entryName];
+      const pfx = componentToLegacy(tm.prefix || '');
+      const sfx = componentToLegacy(tm.suffix || '');
+      const combined = (pfx + entryName + sfx).trim();
+      if (combined) return combined;
+    }
+    return componentToLegacy(entryName || '').trim();
+  }
+
   function sendScoreboardSnapshot() {
-    if (!bot || !bot.scoreboard) return;
-    const sb = bot.scoreboard.sidebar;
-    if (!sb) {
+    let title = '';
+    let lines = [];
+
+    // 1. Primary: Raw MC 1.21.11 protocol tracker (supports TAB, FastBoard, FeatherBoard, number_format, HEX RGB)
+    const rawObj = sbSidebarName ? sbObjectives.get(sbSidebarName) : null;
+    if (rawObj && rawObj.scores.size > 0) {
+      title = rawObj.title || sbSidebarName;
+      const entries = Array.from(rawObj.scores.entries()).map(([entryName, info]) => {
+        const text = info.displayName
+          ? componentToLegacy(info.displayName).trim()
+          : resolveTeamEntryText(entryName);
+        return {
+          text: text || ' ',
+          value: typeof info.value === 'number' ? info.value : 0,
+          hideScore: Boolean(info.hideScore)
+        };
+      });
+      entries.sort((a, b) => b.value - a.value);
+      lines = entries.slice(0, 15);
+    }
+
+    // 2. Fallback: Mineflayer bot.scoreboard (sidebar or slot '1')
+    if ((!lines.length) && bot && bot.scoreboard) {
+      const sb = bot.scoreboard.sidebar || bot.scoreboard['1'] || bot.scoreboard[1];
+      if (sb) {
+        title = componentToLegacy(sb.title || sb.name || '').trim();
+        const items = Array.isArray(sb.items) ? sb.items : Object.values(sb.itemsMap || {});
+        lines = items
+          .slice()
+          .sort((a, b) => (b.value || 0) - (a.value || 0))
+          .slice(0, 15)
+          .map((it) => {
+            const rawDisp = it.displayName ? componentToLegacy(it.displayName).trim() : '';
+            const resolved = rawDisp || resolveTeamEntryText(it.name || '');
+            return {
+              text: resolved || ' ',
+              value: typeof it.value === 'number' ? it.value : 0,
+              hideScore: false
+            };
+          });
+      }
+    }
+
+    if (!lines.length) {
       if (lastScoreboardSig !== '') {
         lastScoreboardSig = '';
         safeSend(ws, { type: 'scoreboard', title: '', lines: [] });
       }
       return;
     }
-    const title = componentToLegacy(sb.title || sb.name || '').trim();
-    const lines = (sb.items || []).slice(0, 15).map((it) => ({
-      text: componentToLegacy(it.displayName || it.name || '').trim(),
-      value: typeof it.value === 'number' ? it.value : 0
-    }));
     const payload = { type: 'scoreboard', title, lines };
     const sig = JSON.stringify(payload);
     if (sig !== lastScoreboardSig) {
@@ -558,6 +622,22 @@ wss.on('connection', (ws) => {
     }
   };
 
+  function packBlockMeta(blk) {
+    if (!blk || !blk.name) return 0;
+    const n = blk.name;
+    if (!n.includes('stairs') && !n.includes('slab') && !n.includes('door') && !n.includes('ladder')) return 0;
+    let props = null;
+    try { props = typeof blk.getProperties === 'function' ? blk.getProperties() : null; } catch (_) {}
+    if (!props) return 0;
+    let meta = 0;
+    if (props.facing === 'south') meta |= 1;
+    else if (props.facing === 'east') meta |= 2;
+    else if (props.facing === 'west') meta |= 3;
+    if (props.half === 'top' || props.type === 'top') meta |= 4;
+    if (props.type === 'double' || props.open === true || props.open === 'true') meta |= 8;
+    return meta;
+  }
+
   const streamChunk = (cx, cz, centerY) => {
     if (!bot || !bot.world) return false;
     const key = `${cx},${cz}`;
@@ -594,7 +674,11 @@ wss.on('connection', (ws) => {
               break;
             }
           }
-          if (exposed) batch.push([wx, wy - yOffset, wz, mapped]);
+          if (exposed) {
+            const meta = packBlockMeta(blk);
+            if (meta > 0) batch.push([wx, wy - yOffset, wz, mapped, meta]);
+            else batch.push([wx, wy - yOffset, wz, mapped]);
+          }
         }
       }
     }
@@ -781,6 +865,107 @@ wss.on('connection', (ws) => {
       bot.on('scoreUpdated', () => { try { sendScoreboardSnapshot(); } catch (_) {} });
       bot.on('scoreRemoved', () => { try { sendScoreboardSnapshot(); } catch (_) {} });
       bot.on('scoreboardPosition', () => { try { sendScoreboardSnapshot(); } catch (_) {} });
+
+      // Raw MC 1.21.11 protocol hooks for TAB / FastBoard / Paper Scoreboards + Teams
+      if (bot._client && typeof bot._client.on === 'function') {
+        bot._client.on('scoreboard_objective', (pkt) => {
+          try {
+            if (!pkt || !pkt.name) return;
+            const action = Number(pkt.action);
+            if (action === 1) {
+              sbObjectives.delete(pkt.name);
+              if (sbSidebarName === pkt.name) sbSidebarName = '';
+            } else {
+              let obj = sbObjectives.get(pkt.name);
+              if (!obj) { obj = { title: '', scores: new Map(), blankFormat: false }; sbObjectives.set(pkt.name, obj); }
+              const rawTitle = pkt.displayText !== undefined ? pkt.displayText : pkt.display_text;
+              if (rawTitle !== undefined) obj.title = componentToLegacy(rawTitle).trim();
+              if (pkt.number_format === 0 || pkt.styling === 0) obj.blankFormat = true;
+            }
+            sendScoreboardSnapshot();
+          } catch (_) {}
+        });
+
+        bot._client.on('scoreboard_display_objective', (pkt) => {
+          try {
+            if (!pkt) return;
+            const pos = pkt.position;
+            if (pos === 1 || pos === 'sidebar' || pos === '1') {
+              sbSidebarName = pkt.name || '';
+              sendScoreboardSnapshot();
+            }
+          } catch (_) {}
+        });
+
+        const handleScorePacket = (pkt) => {
+          try {
+            if (!pkt) return;
+            const objName = pkt.scoreName || pkt.objective_name || pkt.objectiveName;
+            const entry = pkt.itemName || pkt.entity_name || pkt.entityName;
+            if (!objName || !entry) return;
+            let obj = sbObjectives.get(objName);
+            if (!obj) { obj = { title: objName, scores: new Map(), blankFormat: false }; sbObjectives.set(objName, obj); }
+            if (pkt.action === 1) {
+              obj.scores.delete(entry);
+            } else {
+              const hideScore = obj.blankFormat || pkt.number_format === 0 || pkt.styling === 0;
+              obj.scores.set(entry, {
+                value: typeof pkt.value === 'number' ? pkt.value : 0,
+                displayName: pkt.display_name || pkt.displayName || null,
+                hideScore
+              });
+            }
+            if (objName === sbSidebarName || !sbSidebarName) {
+              if (!sbSidebarName && obj.scores.size > 0) sbSidebarName = objName;
+              sendScoreboardSnapshot();
+            }
+          } catch (_) {}
+        };
+        bot._client.on('scoreboard_score', handleScorePacket);
+        bot._client.on('update_score', handleScorePacket);
+
+        bot._client.on('reset_score', (pkt) => {
+          try {
+            if (!pkt) return;
+            const entry = pkt.entity_name || pkt.entityName || pkt.itemName;
+            const objName = pkt.objective_name || pkt.objectiveName || pkt.scoreName;
+            if (!entry) return;
+            if (objName) {
+              const obj = sbObjectives.get(objName);
+              if (obj) obj.scores.delete(entry);
+            } else {
+              for (const obj of sbObjectives.values()) obj.scores.delete(entry);
+            }
+            sendScoreboardSnapshot();
+          } catch (_) {}
+        });
+
+        bot._client.on('teams', (pkt) => {
+          try {
+            if (!pkt || !pkt.team) return;
+            const mode = Number(pkt.mode);
+            if (mode === 1) {
+              const old = sbTeams.get(pkt.team);
+              if (old) { for (const p of old.players) sbPlayerTeam.delete(p); }
+              sbTeams.delete(pkt.team);
+            } else {
+              let tm = sbTeams.get(pkt.team);
+              if (!tm) { tm = { prefix: '', suffix: '', players: new Set() }; sbTeams.set(pkt.team, tm); }
+              if (mode === 0 || mode === 2) {
+                if (pkt.prefix !== undefined) tm.prefix = componentToLegacy(pkt.prefix);
+                if (pkt.suffix !== undefined) tm.suffix = componentToLegacy(pkt.suffix);
+              }
+              if ((mode === 0 || mode === 3) && Array.isArray(pkt.players)) {
+                for (const p of pkt.players) { tm.players.add(p); sbPlayerTeam.set(p, pkt.team); }
+              }
+              if (mode === 4 && Array.isArray(pkt.players)) {
+                for (const p of pkt.players) { tm.players.delete(p); if (sbPlayerTeam.get(p) === pkt.team) sbPlayerTeam.delete(p); }
+              }
+            }
+            if (sbSidebarName) sendScoreboardSnapshot();
+          } catch (_) {}
+        });
+      }
 
       bot.on('bossBarCreated', (bar) => {
         if (!bar) return;
